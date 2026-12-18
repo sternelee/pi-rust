@@ -1320,6 +1320,17 @@ pub enum RuntimeActionId {
     /// `notifyType` (`info`, `warning`, or `error`). The action acknowledges
     /// queueing without waiting for the user's response.
     UiNotify = 34,
+    /// Reserve, renew, release and list line-range leases on files.
+    ///
+    /// Args: `{"op":"acquire"|"release"|"renew"|"list","paths":[...],
+    /// "cwd":"…","intent":"…"}`. `paths` entries are `path#start-end`
+    /// (1-based inclusive); `path#` means the whole file. `list` accepts
+    /// optional `path` instead of `paths`. Acquire is all-or-nothing and
+    /// answers `{"granted":false,"conflict":…}` on a collision.
+    /// The actor is host-derived (`nativeDurableActor` of the calling child
+    /// run, or the main session), so a worker cannot claim or release for
+    /// another. The native `edit`/`write` tools enforce the same table.
+    FileLease = 35,
 }
 
 /// Error returned when a plugin passes a numeric runtime-action id that this
@@ -1374,6 +1385,7 @@ impl TryFrom<u32> for RuntimeActionId {
             32 => Ok(Self::GetEditorText),
             33 => Ok(Self::IndependentRun),
             34 => Ok(Self::UiNotify),
+            35 => Ok(Self::FileLease),
             other => Err(UnknownRuntimeActionId(other)),
         }
     }
@@ -1421,6 +1433,7 @@ impl RuntimeActionId {
         Self::GetEditorText,
         Self::IndependentRun,
         Self::UiNotify,
+        Self::FileLease,
     ];
 
     /// The highest defined action id.
@@ -2863,7 +2876,8 @@ mod tests {
         assert!(RuntimeActionId::ALL.contains(&RuntimeActionId::GetEditorText));
         assert_eq!(u32::from(RuntimeActionId::IndependentRun), 33);
         assert_eq!(u32::from(RuntimeActionId::UiNotify), 34);
-        assert_eq!(RuntimeActionId::MAX, 34);
+        assert_eq!(u32::from(RuntimeActionId::FileLease), 35);
+        assert_eq!(RuntimeActionId::MAX, 35);
         // One past the highest defined id is rejected (nothing is silently
         // accepted), and so is the u32 ceiling.
         let one_past_last = RuntimeActionId::MAX + 1;

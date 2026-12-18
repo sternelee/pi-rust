@@ -163,6 +163,37 @@ async fn children_cannot_expand_tools_or_create_grandchildren() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_child_gets_a_distinct_host_actor() {
+    let (parent, _, _) = parent(FauxScript::new()).await;
+    async fn actor_of(child: &ChildHarness) -> String {
+        child
+            .execution_scope
+            .run(async { rpi_agent::tool_execution_scope::execution_context() })
+            .await
+            .as_ref()
+            .and_then(|context| context.get("nativeDurableActor"))
+            .and_then(|actor| actor.as_str())
+            .map(str::to_owned)
+            .expect("every child run carries a host actor")
+    }
+    let first = parent
+        .create_independent_run(session("first"), emitter(), 1, None)
+        .await
+        .unwrap();
+    let second = parent
+        .create_independent_run(session("second"), emitter(), 1, None)
+        .await
+        .unwrap();
+    let first_actor = actor_of(&first).await;
+    let second_actor = actor_of(&second).await;
+    // sessionId is cloned into both children; the actor is what a lease table
+    // or worker roster can actually key on.
+    assert_ne!(first_actor, second_actor);
+    assert!(first_actor.starts_with("child-"), "{first_actor}");
+    assert!(second_actor.starts_with("child-"), "{second_actor}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn child_turn_budget_is_per_instance_and_does_not_change_parent_or_environment() {
     let _env_guard = crate::run_budget::MAX_TURNS_ENV_TEST_LOCK.lock().await;
     let script = FauxScript::new();

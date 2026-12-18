@@ -17,6 +17,8 @@ categories = ["api-bindings", "development-tools::ffi"]
 rpi-plugin-sdk = { workspace = true }
 rpi-ai = { workspace = true }
 rpi-agent = { workspace = true }
+# Process-wide region lease table shared with the native edit/write tools.
+rpi-tools = { workspace = true }
 libloading = "0.8"
 tokio = { workspace = true }
 tokio-util = { workspace = true }

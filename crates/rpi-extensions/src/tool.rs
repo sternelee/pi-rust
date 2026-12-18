@@ -586,6 +586,30 @@ impl ToolCallContext {
 #[path = "tool/context_tests.rs"]
 mod context_tests;
 
+/// Stamp the host-owned per-run actor into a plugin's `__rpi` context.
+///
+/// `sessionId` is cloned into every independent run, so it cannot tell two
+/// workers apart; the harness mints a distinct `nativeDurableActor` per child
+/// run (agent_harness/child.rs) and the execution scope is task-local to the
+/// running tool. Plugin-side coordination (file leases, worker rosters) can
+/// therefore key on host identity rather than a model-supplied label. A forged
+/// `actorId` is always overwritten or stripped, on both driver paths.
+fn inject_child_actor(context: &mut Value) {
+    let actor = rpi_agent::tool_execution_scope::execution_context()
+        .as_ref()
+        .and_then(|scope| scope.get("nativeDurableActor"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    match actor {
+        Some(actor) => context["actorId"] = serde_json::json!(actor),
+        None => {
+            if let Some(object) = context.as_object_mut() {
+                object.remove("actorId");
+            }
+        }
+    }
+}
+
 /// Add the host context to one plugin tool call's arguments.
 ///
 /// Injected here — inside the adapter, on a copy — rather than in the agent loop
@@ -797,6 +821,14 @@ impl AgentTool for PluginToolAdapter {
             context["runtimeHandle"] = serde_json::json!(invocation.user_data() as usize);
             context["runtimeKey"] = serde_json::json!(invocation.invocation_key());
             context["independentRun"] = serde_json::json!(invocation.is_independent_invocation());
+            // Per-run identity. `sessionId` is cloned into every child run, so
+            // it cannot tell two workers apart; the harness mints a distinct
+            // `nativeDurableActor` per independent run (agent_harness/child.rs)
+            // and the scope is task-local to this tool's execution. Exposing it
+            // lets plugin-side coordination (file leases, worker rosters) key
+            // on host identity instead of a model-supplied label. Always
+            // overwrite: a forged actorId must not survive on the main session.
+            inject_child_actor(context);
         }
         let public_binding = PublicBindingGuard::capture(&params, invocation.as_deref());
         let params_json = serde_json::to_string(&params).unwrap_or_else(|_| "null".to_string());
@@ -1382,6 +1414,49 @@ mod tests {
                     call.await.unwrap();
                 }
                 assert_eq!(take_last_params()["__rpi"]["independentRun"], independent);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn child_actor_id_is_host_supplied_and_never_model_supplied() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let bridge =
+            crate::ActionBridge::new(tokio::runtime::Handle::current(), Arc::new(BindingHost));
+        let scope = Arc::new(
+            rpi_agent::tool_execution_scope::ToolExecutionScope::with_context(json!({
+                "nativeDurableActor": "child-actor-1"
+            })),
+        );
+        for wake in [false, true] {
+            let mut adapter = echo_adapter().with_context(ToolCallContext::new("project-cwd"));
+            adapter.handle.runtime_handle = Some(bridge.user_data() as usize);
+            adapter.handle.poll_fn = binding_poll;
+            adapter.handle.set_waker_fn = wake.then_some(binding_waker);
+            for independent in [false, true] {
+                reset_counters();
+                let call = adapter.execute(
+                    "context",
+                    json!({"mode":"legacy", "__rpi":{"actorId":"forged-by-the-model"}}),
+                    CancellationToken::new(),
+                    Arc::new(|_| {}),
+                );
+                if independent {
+                    scope.run(call).await.unwrap();
+                } else {
+                    call.await.unwrap();
+                }
+                let params = take_last_params();
+                if independent {
+                    // Two workers share one sessionId; only the actor tells
+                    // them apart, so it must come from the child's scope.
+                    assert_eq!(params["__rpi"]["actorId"], "child-actor-1");
+                } else {
+                    assert!(
+                        params["__rpi"].get("actorId").is_none(),
+                        "a forged actorId must not survive on the main session: {params}"
+                    );
+                }
             }
         }
     }

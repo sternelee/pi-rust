@@ -1017,6 +1017,11 @@ struct ToolInvocation {
     key: String,
     signal: tokio_util::sync::CancellationToken,
     tool_call_id: Option<String>,
+    /// Host-minted actor of the calling run (`nativeDurableActor`), captured on
+    /// the tool's own task. Runtime actions are dispatched on a fresh task, so
+    /// the task-local scope is gone by then; actions that need a stable caller
+    /// identity (file leases) must use this instead.
+    actor: Option<String>,
 }
 
 impl ActionBridge {
@@ -1092,6 +1097,12 @@ impl ActionBridge {
                 key: uuid::Uuid::new_v4().to_string(),
                 signal,
                 tool_call_id,
+                actor: rpi_agent::tool_execution_scope::execution_context().and_then(|context| {
+                    context
+                        .get("nativeDurableActor")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                }),
             }),
             execution_context,
             tool_program,
@@ -1632,6 +1643,9 @@ async fn dispatch(
         RuntimeActionId::StdioLifecycle => {
             Err("stdio lifecycle requires a plugin context".to_owned())
         }
+        RuntimeActionId::FileLease => {
+            Err("FileLease requires a plugin bridge; it is served by the extension host".into())
+        }
     }
 }
 
@@ -1914,6 +1928,18 @@ fn run_action(
                 let _ = tx.send(result);
             });
         }
+    } else if action == RuntimeActionId::FileLease {
+        // Pure in-process lease bookkeeping (no harness, no Tokio worker needed),
+        // so it is safe on a current-thread bridge too. The actor comes from the
+        // invocation captured on the tool's task, because this dispatch runs off
+        // it and would otherwise read no execution scope at all.
+        let actor = bridge
+            .invocation
+            .as_ref()
+            .and_then(|invocation| invocation.actor.clone());
+        let args = crate::file_lease::with_host_actor(args, actor.as_deref());
+        let result = crate::file_lease::handle_file_lease(args);
+        let _ = tx.send(result);
     } else if action == RuntimeActionId::UiNotify {
         // One-way UI writes finish here even on a current-thread runtime.
         let _ = tx.send(ui_dialog.notify(args));
@@ -2073,8 +2099,12 @@ mod tests {
         );
         // UiNotify writes only to the UI mailbox.
         assert_eq!(RuntimeActionId::try_from(34), Ok(RuntimeActionId::UiNotify));
+        assert_eq!(
+            RuntimeActionId::try_from(35),
+            Ok(RuntimeActionId::FileLease)
+        );
         assert!(
-            RuntimeActionId::try_from(35).is_err(),
+            RuntimeActionId::try_from(36).is_err(),
             "a new RuntimeActionId was added: re-verify that host-only child-agent control \
              (un-owner-scoped roster/stop) is still unreachable from the plugin ABI"
         );
