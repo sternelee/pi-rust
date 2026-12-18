@@ -4,6 +4,7 @@ pub mod bash;
 pub mod edit;
 pub mod edit_diff;
 pub mod external;
+pub mod lease;
 pub mod powershell;
 pub mod read;
 pub mod tool_context;
@@ -15,6 +16,7 @@ pub use external::{
     create_external_tool, validate_external_tool_definitions, ExternalToolBackend,
     ExternalToolDefinition,
 };
+pub use lease::create_lease_tool;
 pub use powershell::create_powershell_tool;
 pub use read::{create_read_tool, ProcessedImage, ReadImageProcessor, ReadToolOptions};
 pub use tool_context::ExecutionToolContext;

@@ -17,7 +17,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::env::{ExecutionEnv, FileKind};
+use crate::env::{ExecutionEnv, FileInfo, FileKind};
 use crate::error::FileError;
 use crate::file_io::{
     resolve_client_path, FileIOOperation, FileIOReadRange, FileIORouter, FileIOSnapshot,
@@ -29,6 +29,7 @@ use crate::truncate::{
     format_size, truncate_head, TruncationLimit, TruncationOptions, TruncationResult,
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES,
 };
+use crate::version::{content_version, weak_version, VERSION_HASH_MAX_BYTES};
 #[path = "read_preview.rs"]
 mod preview;
 
@@ -52,6 +53,10 @@ pub struct ReadInput {
 pub struct ReadToolDetails {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub truncation: Option<TruncationResult>,
+    /// Content version of the file at read time, also reported on the first
+    /// output line so the model can quote it as `expectVersion`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 /// Options for `create_read_tool`. Mirrors TS `ReadToolOptions`.
@@ -125,7 +130,9 @@ impl ReadTool {
                 "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). \
                  Images are sent as attachments. For text files, output is truncated to {DEFAULT_MAX_LINES} \
                  lines or {kb}KB (whichever is hit first). Use offset/limit for large files. When you need \
-                 the full file, continue with offset until complete.",
+                 the full file, continue with offset until complete. The first output line reports \
+                 a [version: ...] token identifying the exact bytes read; pass it as expectVersion to \
+                 write so a concurrent change is refused instead of silently overwritten.",
                 kb = DEFAULT_MAX_BYTES / 1024
             ),
             parameters: rpi_ai::types::Schema::new(serde_json::to_value(params).unwrap_or_default()),
@@ -191,9 +198,9 @@ impl AgentTool for ReadTool {
             result = read_local(&*self.env, &abs, &input, &signal) => result,
         }
         .map_err(file_err_to_agent)?;
-        let page = match local {
-            LocalRead::Page(page) => page,
-            LocalRead::Bytes(bytes) => {
+        let (page, version) = match local {
+            LocalRead::Page { page, info } => (page, info.as_ref().map(weak_version)),
+            LocalRead::Bytes { bytes, info } => {
                 if let Some(mime) = detect_supported_image_mime_type(&bytes) {
                     return Ok(image_result(
                         mime,
@@ -202,16 +209,30 @@ impl AgentTool for ReadTool {
                         self.image_processor.as_deref(),
                     ));
                 }
-                eager_text_page(&bytes, &input)
+                // Strong versus weak depends on the file size alone, matching
+                // `current_version`, so a later write can always compare.
+                let version = match &info {
+                    Some(info) if info.size > VERSION_HASH_MAX_BYTES => Some(weak_version(info)),
+                    _ => Some(content_version(&bytes)),
+                };
+                (eager_text_page(&bytes, &input), version)
             }
         };
-        text_result(page, &input)
+        text_result(page, &input, version)
     }
 }
 
 enum LocalRead {
-    Page(TextPage),
-    Bytes(Vec<u8>),
+    Page {
+        page: TextPage,
+        /// Metadata of a streamed (large) file: its version stays weak so the
+        /// preview path never has to read the whole file just to hash it.
+        info: Option<FileInfo>,
+    },
+    Bytes {
+        bytes: Vec<u8>,
+        info: Option<FileInfo>,
+    },
 }
 
 async fn read_local(
@@ -222,10 +243,10 @@ async fn read_local(
 ) -> Result<LocalRead, FileError> {
     // Probe regular files only. Preserve the backend's ordinary read path for
     // files without a usable size, special paths, and custom file systems.
-    let large_file = env
-        .file_info(path, Some(signal))
-        .await
-        .is_ok_and(|info| info.kind == FileKind::File && info.size > READ_CHUNK_BYTES as u64);
+    let info = env.file_info(path, Some(signal)).await.ok();
+    let large_file = info
+        .as_ref()
+        .is_some_and(|info| info.kind == FileKind::File && info.size > READ_CHUNK_BYTES as u64);
     if large_file {
         if let Some(file) = env.open_read_file(path).await? {
             let length = file
@@ -237,16 +258,19 @@ async fn read_local(
                 // The full image detector may need more chunks, for example
                 // to distinguish a static PNG from an animated PNG.
                 if detect_supported_image_mime_type(&first).is_some() {
-                    return file.read_all().await.map(LocalRead::Bytes);
+                    return file
+                        .read_all()
+                        .await
+                        .map(|bytes| LocalRead::Bytes { bytes, info: None });
                 }
                 let page = read_text_preview(&*file, length, first, input).await?;
-                return Ok(LocalRead::Page(page));
+                return Ok(LocalRead::Page { page, info });
             }
         }
     }
     env.read_binary_file(path, Some(signal))
         .await
-        .map(LocalRead::Bytes)
+        .map(|bytes| LocalRead::Bytes { bytes, info })
 }
 
 fn start_line(input: &ReadInput) -> usize {
@@ -272,7 +296,11 @@ fn eager_text_page(bytes: &[u8], input: &ReadInput) -> TextPage {
     }
 }
 
-fn text_result(page: TextPage, input: &ReadInput) -> Result<AgentToolResult, AgentError> {
+fn text_result(
+    page: TextPage,
+    input: &ReadInput,
+    version: Option<String>,
+) -> Result<AgentToolResult, AgentError> {
     let TextPage {
         truncation,
         file_lines,
@@ -323,12 +351,19 @@ fn text_result(page: TextPage, input: &ReadInput) -> Result<AgentToolResult, Age
         }
         (output, None)
     };
-    let details = details.map_or(serde_json::Value::Null, |truncation| {
+    let output = match &version {
+        Some(version) => format!("[version: {version}]\n{output}"),
+        None => output,
+    };
+    let details = if details.is_none() && version.is_none() {
+        serde_json::Value::Null
+    } else {
         serde_json::to_value(ReadToolDetails {
-            truncation: Some(truncation),
+            truncation: details,
+            version,
         })
         .unwrap_or(serde_json::Value::Null)
-    });
+    };
     Ok(AgentToolResult {
         content: vec![TextContentOrImage::text(output)],
         details,

@@ -3873,6 +3873,7 @@ async fn rpc_configure_external_tools(
         "read",
         "write",
         "edit",
+        "lease",
         "bash",
         "powershell",
         "docs",

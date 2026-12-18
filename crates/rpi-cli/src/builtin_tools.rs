@@ -5,8 +5,8 @@ use std::sync::Arc;
 use rpi_agent::AgentTool;
 use rpi_harness::types::{HarnessTool, ToolReplay};
 use rpi_tools::{
-    create_bash_tool, create_edit_tool, create_read_tool, create_write_tool, BashToolOptions,
-    ExecutionToolContext, ReadToolOptions,
+    create_bash_tool, create_edit_tool, create_lease_tool, create_read_tool, create_write_tool,
+    BashToolOptions, ExecutionToolContext, ReadToolOptions,
 };
 
 pub(crate) struct BuiltinTool {
@@ -62,6 +62,12 @@ pub(crate) const DEFAULT_TOOLS: &[BuiltinTool] = &[
         factory: |context, _| create_write_tool(context),
     },
     BuiltinTool {
+        name: "lease",
+        prompt_snippet: "Reserve a line range of a file while editing it so concurrent workers do not change the same region",
+        replay: ToolReplay::Safe,
+        factory: |context, _| create_lease_tool(context),
+    },
+    BuiltinTool {
         name: "docs",
         prompt_snippet: "Look up rpi commands, extensions, Pi package compatibility and .rpi configuration instead of guessing",
         replay: ToolReplay::Safe,
@@ -100,7 +106,7 @@ mod tests {
 
         assert_eq!(
             BUILTIN_TOOL_NAMES,
-            &["read", "bash", "edit", "write", "docs"]
+            &["read", "bash", "edit", "write", "lease", "docs"]
         );
         assert_eq!(schema_names, BUILTIN_TOOL_NAMES);
     }

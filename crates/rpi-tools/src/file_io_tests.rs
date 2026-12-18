@@ -344,7 +344,17 @@ async fn capabilities_four_combinations_keep_disk_and_buffer_separate() {
             .await
             .unwrap(),
         );
-        assert_eq!(read, if read_text { "buffer" } else { "disk" });
+        // The local read path prefixes a content-version line; the client
+        // backend path does not (it cannot hash the remote file).
+        let local_read = format!("[version: {}]\ndisk", crate::content_version(b"disk"));
+        assert_eq!(
+            read,
+            if read_text {
+                "buffer".to_string()
+            } else {
+                local_read
+            }
+        );
         let write = run(
             create_write_tool(&ctx),
             serde_json::json!({"path":"buffer", "content":"written"}),

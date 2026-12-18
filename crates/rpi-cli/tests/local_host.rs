@@ -1130,7 +1130,7 @@ async fn terminal_attachment_runs_native_session_commands_in_the_host() {
         tools.sort_unstable();
         assert_eq!(
             tools,
-            ["bash", "docs", "durable", "echo", "edit", "read", "write"]
+            ["bash", "docs", "durable", "echo", "edit", "lease", "read", "write"]
         );
         sse_reply(
             &mut upstream,

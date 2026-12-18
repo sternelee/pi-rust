@@ -46,6 +46,17 @@ fn text_output(r: &rpi_agent::types::AgentToolResult) -> String {
         .join("\n")
 }
 
+/// Remove the leading `[version: ...]` metadata line, leaving the file text.
+fn strip_version(output: String) -> String {
+    if output.starts_with("[version: ") {
+        return output
+            .split_once('\n')
+            .map(|(_, body)| body.to_string())
+            .unwrap_or_default();
+    }
+    output
+}
+
 async fn run_read(
     tool: Arc<dyn AgentTool>,
     params: serde_json::Value,
@@ -65,7 +76,13 @@ async fn read_replaces_invalid_utf8_like_text_decoder() {
         .await
         .expect("invalid UTF-8 should be lossily decoded");
     let out = text_output(&result);
-    assert_eq!(out, "a\u{fffd}b");
+    assert_eq!(
+        out,
+        format!(
+            "[version: {}]\na\u{fffd}b",
+            rpi_tools::content_version(&[b'a', 0xff, b'b'])
+        )
+    );
 }
 struct TestImageProcessor;
 
@@ -168,8 +185,12 @@ async fn read_does_not_overcount_trailing_newline_at_limit() {
     let result = run_read(tool, serde_json::json!({ "path": "exact.txt" }))
         .await
         .expect("read ok");
-    // No truncation → details is Null, no continuation notice.
-    assert!(result.details.is_null());
+    // No truncation → no truncation details and no continuation notice. The
+    // content version is still reported, in details and on the first line.
+    assert!(result.details.get("truncation").is_none());
+    let version = result.details["version"].as_str().expect("version");
+    assert!(version.starts_with("c1:"), "version was {version}");
+    assert!(text_output(&result).starts_with(&format!("[version: {version}]\n")));
     assert!(!text_output(&result).contains("Use offset="));
 }
 
@@ -261,8 +282,22 @@ async fn native_large_text_preview_matches_eager_ranges_and_metadata() {
             let actual = run_read(native.clone(), params.clone()).await;
             match (expected, actual) {
                 (Ok(expected), Ok(actual)) => {
-                    assert_eq!(text_output(&actual), text_output(&expected), "{params}");
-                    assert_eq!(actual.details, expected.details, "{params}");
+                    // Versions legitimately differ between backends (weak
+                    // metadata versions carry the backend's own mtime), so the
+                    // comparison covers content and truncation metadata only.
+                    assert_eq!(
+                        strip_version(text_output(&actual)),
+                        strip_version(text_output(&expected)),
+                        "{params}"
+                    );
+                    let mut actual_details = actual.details.clone();
+                    let mut expected_details = expected.details.clone();
+                    for details in [&mut actual_details, &mut expected_details] {
+                        if let Some(object) = details.as_object_mut() {
+                            object.remove("version");
+                        }
+                    }
+                    assert_eq!(actual_details, expected_details, "{params}");
                 }
                 (Err(AgentError::Tool(expected)), Err(AgentError::Tool(actual))) => {
                     assert_eq!(actual, expected, "{params}");

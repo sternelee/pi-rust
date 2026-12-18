@@ -729,6 +729,50 @@ fn build_diff_result(parts: &TextDiff<'_, '_, '_, str>, context_lines: usize) ->
     }
 }
 
+/// The old-file line span an edit changed (1-based inclusive) and the net line
+/// delta, used to enforce and shift region leases. `None` when nothing changed.
+pub(super) fn changed_old_span(before: &str, after: &str) -> Option<(usize, usize, isize)> {
+    if before == after {
+        return None;
+    }
+    let parts = TextDiff::from_lines(before, after);
+    let old_lines = parts
+        .ops()
+        .iter()
+        .map(|op| op.old_range().end)
+        .max()
+        .unwrap_or(0);
+    let mut start = usize::MAX;
+    let mut end = 0usize;
+    let mut old_total = 0isize;
+    let mut new_total = 0isize;
+    for op in parts.ops() {
+        old_total += op.old_range().len() as isize;
+        new_total += op.new_range().len() as isize;
+        if op.tag() == DiffTag::Equal {
+            continue;
+        }
+        let range = op.old_range();
+        if !range.is_empty() {
+            start = start.min(range.start + 1);
+            end = end.max(range.end);
+        } else {
+            // A pure insertion sits at a line boundary in the old file. Treat it
+            // as touching the line above and below the insertion point so a
+            // lease on either side still collides.
+            let boundary = range.start;
+            let first = boundary.clamp(1, old_lines.max(1));
+            let last = (boundary + 1).min(old_lines.max(1));
+            start = start.min(first);
+            end = end.max(last);
+        }
+    }
+    if start == usize::MAX {
+        return None;
+    }
+    Some((start, end, new_total - old_total))
+}
+
 fn first_changed_line(parts: &TextDiff<'_, '_, '_, str>) -> Option<usize> {
     parts
         .ops()

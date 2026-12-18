@@ -41,6 +41,8 @@ tracing = { workspace = true }
 base64 = { workspace = true }
 tempfile = { workspace = true }
 uuid = { workspace = true }
+# Content-derived file versions (`read` reports them, `write`/`edit` CAS on them).
+sha2 = "0.10"
 
 # M4: path resolution, diff/patch, fuzzy-match normalization, shell detection
 dirs = "5"

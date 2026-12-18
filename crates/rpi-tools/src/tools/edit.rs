@@ -31,10 +31,11 @@ use crate::file_io::{
 use crate::file_mutation_queue::MutatingEnv;
 use crate::path_utils::resolve_tool_path;
 use crate::tools::edit_diff::{
-    apply_edits_with_cancel, diff_skipped, mutation_diff_details, strip_bom, ReplaceEdit,
-    MAX_DIFF_INPUT_BYTES,
+    apply_edits_with_cancel, changed_old_span, diff_skipped, mutation_diff_details, strip_bom,
+    ReplaceEdit, MAX_DIFF_INPUT_BYTES,
 };
 use crate::tools::tool_context::ExecutionToolContext;
+use crate::version::{content_version, current_version, version_matches};
 
 // Input for the edit tool. Mirrors TS `EditToolInput`.
 #[derive(Debug, Clone, JsonSchema, Deserialize)]
@@ -43,6 +44,12 @@ pub struct EditInput {
     pub path: String,
     /// One or more targeted replacements.
     pub edits: Vec<ReplaceEditJson>,
+    /// Optional base version: the `[version: ...]` token from `read`. When the
+    /// file has moved on, the edit still applies if every oldText matches the
+    /// current content (a rebase); otherwise it fails with the current version
+    /// and the current text to rebuild the edit from.
+    #[serde(default, rename = "expectVersion")]
+    pub expect_version: Option<String>,
 }
 
 // JSON-schema-facing edit shape (camelCase to match the TS wire contract).
@@ -65,6 +72,20 @@ pub struct EditToolDetails {
     pub first_changed_line: Option<usize>,
 }
 
+/// What a versioned edit produced, beyond the optional diff preview.
+struct EditOutcome {
+    preview: Option<(String, String)>,
+    /// Version of the content just written.
+    version: String,
+    /// `(base, current)` when the caller's base version was stale and the edit
+    /// applied to newer content anyway.
+    rebased: Option<(String, String)>,
+}
+
+/// Largest current-file excerpt appended to a stale-base conflict. Bigger
+/// files keep the matcher's bounded candidate hints instead.
+const MAX_CONFLICT_EXCERPT_BYTES: usize = 8 * 1024;
+
 /// The built-in `edit` tool.
 pub struct EditTool {
     schema: Tool,
@@ -77,7 +98,7 @@ impl EditTool {
         let params = schemars::schema_for!(EditInput);
         Tool {
             name: "edit".to_string(),
-            description: "Edit a single file using exact text replacement. Before editing, use read to inspect the current target region and copy oldText from that output, preserving whitespace and excluding display line numbers or truncation markers. If matching fails, read the target region again and rebuild the edit from the current content before retrying. Every edits[].oldText must match a unique, non-overlapping region of the original file. Each edit is matched against the same original file snapshot, not incrementally after earlier edits. Do not include overlapping or nested edits. If two changes affect the same block or nearby lines, merge them into one edit. Choose enough surrounding lines from the read output to make each oldText occur exactly once in the entire file; do not use a repeated statement or short identifier alone. If multiple matches are reported, use their line numbers and context to expand oldText for the intended location before retrying. Use camelCase oldText/newText fields.".to_string(),
+            description: "Edit a single file using exact text replacement. Before editing, use read to inspect the current target region and copy oldText from that output, preserving whitespace and excluding display line numbers or truncation markers. If matching fails, read the target region again and rebuild the edit from the current content before retrying. Every edits[].oldText must match a unique, non-overlapping region of the original file. Each edit is matched against the same original file snapshot, not incrementally after earlier edits. Do not include overlapping or nested edits. If two changes affect the same block or nearby lines, merge them into one edit. Choose enough surrounding lines from the read output to make each oldText occur exactly once in the entire file; do not use a repeated statement or short identifier alone. If multiple matches are reported, use their line numbers and context to expand oldText for the intended location before retrying. Use camelCase oldText/newText fields. Optional expectVersion (the [version: ...] token from read) records the base you edited from: when the file changed underneath you, the edit still applies if every oldText matches the current content (reported as rebased), and otherwise fails with the current version and the current text to rebuild from.".to_string(),
             parameters: rpi_ai::types::Schema::new(
                 serde_json::to_value(params).unwrap_or_default(),
             ),
@@ -132,6 +153,8 @@ impl AgentTool for EditTool {
                 "Edit tool input is invalid. edits must contain at least one replacement.".into(),
             ));
         }
+        let expect_version = input.expect_version;
+        let expect_for_details = expect_version.clone();
         let edits: Vec<ReplaceEdit> = input
             .edits
             .into_iter()
@@ -161,6 +184,12 @@ impl AgentTool for EditTool {
         };
         let abs_str = abs;
         let client_selected = client.is_some();
+        if client_selected && expect_version.is_some() {
+            return Err(AgentError::Tool(
+                "expectVersion is not supported by the configured remote file backend; omit it or use the local backend."
+                    .into(),
+            ));
+        }
 
         let env = self.env.clone();
         let env_ref = env.clone();
@@ -174,10 +203,21 @@ impl AgentTool for EditTool {
             &*env_ref,
             &abs_str,
             &signal,
-            move |cancel: &CancellationToken| -> BoxFuture<'_, Result<Option<(String, String)>, FileError>> {
+            move |cancel: &CancellationToken| -> BoxFuture<'_, Result<EditOutcome, FileError>> {
                 let abs_str = abs_for_closure;
                 async move {
                     check_abort(cancel)?;
+                    // The version is resolved inside the queue, against the same
+                    // bytes the edit will match, so the check and the write are
+                    // atomic with respect to every other writer of this path.
+                    let observed = match expect_version.as_deref() {
+                        Some(_) => Some(current_version(env.as_env(), &abs_str, Some(cancel)).await?),
+                        None => None,
+                    };
+                    let stale = match (expect_version.as_deref(), observed.as_deref()) {
+                        (Some(expected), Some(observed)) => !version_matches(expected, observed),
+                        _ => false,
+                    };
                     let read = if let Some(client) = &client {
                         client
                             .read_text(&abs_str, FileIOReadRange::Complete, cancel)
@@ -197,12 +237,58 @@ impl AgentTool for EditTool {
                         }
                         env.as_env().read_text_file(&abs_str, Some(cancel)).await?
                     };
-                    let (original, final_content) =
-                        prepare_replacement(read, edits, path, cancel).await?;
+                    let path_for_error = path.clone();
+                    let path_for_lease = path_for_error.clone();
+                    // Kept only for a stale-base conflict: the caller then gets
+                    // the current text in the same round trip instead of having
+                    // to read the file again before rebuilding its edit.
+                    let current_text = stale.then(|| read.clone());
+                    let (original, final_content) = prepare_replacement(read, edits, path, cancel)
+                        .await
+                        .map_err(|error| {
+                            if !stale {
+                                return error;
+                            }
+                            let expected = expect_version.as_deref().unwrap_or_default();
+                            let observed = observed.as_deref().unwrap_or_default();
+                            // The matcher already reports the closest current
+                            // region verbatim; add why it moved and how to retry.
+                            let mut message = format!(
+                                "Version conflict in {path_for_error}: expectVersion {expected} is stale, the current version is {observed} (another writer changed this file). Rebuild oldText from the current text below and retry with expectVersion {observed}.\n{error}"
+                            );
+                            if let Some(current) = current_text
+                                .as_deref()
+                                .filter(|text| text.len() <= MAX_CONFLICT_EXCERPT_BYTES)
+                            {
+                                message.push_str(&format!(
+                                    "\n\nCurrent content of {path_for_error} (version {observed}):\n{current}"
+                                ));
+                            }
+                            FileError::new(error.code, message).with_path(path_for_error)
+                        })?;
                     check_abort(cancel)?;
+                    // Region leases: a change touching lines another actor holds
+                    // is refused inside the same per-path critical section as
+                    // the write, so the check cannot race a competing edit.
+                    let leases = crate::region_leases::global();
+                    let actor = crate::region_leases::current_actor();
+                    let changed = changed_old_span(&original, &final_content);
+                    if let Some((start, end, _)) = changed {
+                        if let Err(conflict) = leases.check(&actor, &abs_str, start, end) {
+                            return Err(FileError::new(
+                                FileErrorCode::Invalid,
+                                format!(
+                                    "Lease conflict in {path_for_lease}: this edit changes lines {start}-{end}, but {}. Edit outside the held range, or wait until the holder releases it or the lease expires.",
+                                    conflict.describe(&path_for_lease)
+                                ),
+                            )
+                            .with_path(path_for_lease.clone()));
+                        }
+                    }
                     let preview = (original.len().saturating_add(final_content.len())
                         <= MAX_DIFF_INPUT_BYTES)
                         .then(|| (original, final_content.clone()));
+                    let version = content_version(final_content.as_bytes());
                     if let Some(client) = &client {
                         client
                             .write_text(&abs_str, final_content, cancel)
@@ -213,15 +299,35 @@ impl AgentTool for EditTool {
                             .write_file(&abs_str, FileContent::Text(final_content), Some(cancel))
                             .await?;
                     }
-                    Ok(preview)
+                    if let Some((start, end, delta)) = changed {
+                        leases.shift_after_edit(&actor, &abs_str, start, end, delta);
+                    }
+                    let rebased = stale.then(|| {
+                        (
+                            expect_version.clone().unwrap_or_default(),
+                            observed.clone().unwrap_or_default(),
+                        )
+                    });
+                    Ok(EditOutcome {
+                        preview,
+                        version,
+                        rebased,
+                    })
                 }
                 .boxed()
             },
         )
         .await;
 
-        let preview = preview.map_err(file_err_to_agent)?;
-        let message = format!("Successfully replaced {edits_count} block(s) in {path_for_msg}.");
+        let outcome = preview.map_err(file_err_to_agent)?;
+        let preview = outcome.preview;
+        let mut message =
+            format!("Successfully replaced {edits_count} block(s) in {path_for_msg}.");
+        if let Some((base, current)) = &outcome.rebased {
+            message.push_str(&format!(
+                " Rebased onto version {current}: the file changed since your base {base}, but every oldText still matched the current content. Review the surrounding changes before editing again."
+            ));
+        }
         let mut details = if signal.is_cancelled() {
             diff_skipped("cancelled")
         } else if let Some((original, written)) = preview {
@@ -236,6 +342,17 @@ impl AgentTool for EditTool {
             {
                 details.remove("first_changed_line");
             }
+        }
+
+        if !details.is_object() {
+            details = serde_json::json!({});
+        }
+        details["version"] = serde_json::json!(outcome.version);
+        if let Some(expected) = expect_for_details {
+            details["baseVersion"] = serde_json::json!(expected);
+        }
+        if outcome.rebased.is_some() {
+            details["rebased"] = serde_json::json!(true);
         }
 
         Ok(AgentToolResult {
